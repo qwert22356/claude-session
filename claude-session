@@ -1,0 +1,268 @@
+#!/usr/bin/env python3
+"""
+claude-session — browse and inspect Claude Code session history
+
+Usage:
+  claude-session                        List all sessions (newest first)
+  claude-session --time                 Sort by modification time
+  claude-session --project <name>       Filter by project name
+  claude-session <id>                   Show full session
+  claude-session <id> --head <n>        Show first n exchanges
+  claude-session <id> --grep <pattern>  Search within a session
+  claude-session --grep <pattern>       Search across all sessions
+"""
+
+import argparse
+import json
+import os
+import re
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+PROJECTS_DIR = Path.home() / ".claude" / "projects"
+RESET = "\033[0m"
+BOLD = "\033[1m"
+DIM = "\033[2m"
+CYAN = "\033[36m"
+YELLOW = "\033[33m"
+GREEN = "\033[32m"
+MAGENTA = "\033[35m"
+RED = "\033[31m"
+
+
+def decode_project_name(dirname: str) -> str:
+    return dirname.replace("-", "/").lstrip("/")
+
+
+def find_session_file(session_id: str) -> Path | None:
+    for project_dir in PROJECTS_DIR.iterdir():
+        f = project_dir / f"{session_id}.jsonl"
+        if f.exists():
+            return f
+    return None
+
+
+def parse_messages(path: Path) -> list[dict]:
+    messages = []
+    seen_msg_ids = set()
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            msg_type = obj.get("type")
+            if msg_type not in ("user", "assistant"):
+                continue
+            if obj.get("isMeta"):
+                continue
+            msg = obj.get("message", {})
+            # deduplicate by message id (streaming produces multiple lines)
+            msg_id = msg.get("id") or obj.get("uuid")
+            if msg_id and msg_id in seen_msg_ids:
+                continue
+            if msg_id:
+                seen_msg_ids.add(msg_id)
+            role = msg.get("role", msg_type)
+            content_blocks = msg.get("content", [])
+            text_parts = []
+            if isinstance(content_blocks, str):
+                text_parts.append(content_blocks)
+            else:
+                for block in content_blocks:
+                    if isinstance(block, str):
+                        text_parts.append(block)
+                    elif isinstance(block, dict):
+                        if block.get("type") == "text":
+                            text_parts.append(block.get("text", ""))
+                        elif block.get("type") == "tool_use":
+                            text_parts.append(f"[tool: {block.get('name', '?')}]")
+            text = "\n".join(text_parts).strip()
+            if not text:
+                continue
+            timestamp = obj.get("timestamp", "")
+            messages.append({
+                "role": role,
+                "text": text,
+                "timestamp": timestamp,
+            })
+    return messages
+
+
+def format_ts(ts: str) -> str:
+    if not ts:
+        return ""
+    try:
+        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        local = dt.astimezone()
+        return local.strftime("%Y-%m-%d %H:%M")
+    except Exception:
+        return ts[:16]
+
+
+def truncate(text: str, width: int = 80) -> str:
+    text = text.replace("\n", " ")
+    if len(text) > width:
+        return text[:width - 1] + "…"
+    return text
+
+
+def list_sessions(sort_by_time: bool = False, project_filter: str = "") -> list[dict]:
+    sessions = []
+    if not PROJECTS_DIR.exists():
+        return sessions
+    for project_dir in PROJECTS_DIR.iterdir():
+        if not project_dir.is_dir():
+            continue
+        project_name = decode_project_name(project_dir.name)
+        if project_filter and project_filter.lower() not in project_name.lower():
+            continue
+        for jsonl in project_dir.glob("*.jsonl"):
+            session_id = jsonl.stem
+            mtime = jsonl.stat().st_mtime
+            sessions.append({
+                "id": session_id,
+                "project": project_name,
+                "path": jsonl,
+                "mtime": mtime,
+            })
+
+    if sort_by_time:
+        sessions.sort(key=lambda s: s["mtime"], reverse=True)
+    else:
+        sessions.sort(key=lambda s: s["mtime"], reverse=True)
+    return sessions
+
+
+def cmd_list(args):
+    sessions = list_sessions(
+        sort_by_time=args.time,
+        project_filter=args.project or "",
+    )
+    if not sessions:
+        print("No sessions found.")
+        return
+
+    # group by project
+    by_project: dict[str, list] = {}
+    for s in sessions:
+        by_project.setdefault(s["project"], []).append(s)
+
+    for project, proj_sessions in by_project.items():
+        print(f"\n{BOLD}{CYAN}{project}{RESET}")
+        for s in proj_sessions:
+            mtime_str = datetime.fromtimestamp(s["mtime"]).strftime("%Y-%m-%d %H:%M")
+            # get first user message for preview
+            preview = ""
+            try:
+                msgs = parse_messages(s["path"])
+                user_msgs = [m for m in msgs if m["role"] == "user"]
+                if user_msgs:
+                    preview = truncate(user_msgs[0]["text"], 60)
+            except Exception:
+                pass
+            print(f"  {DIM}{mtime_str}{RESET}  {YELLOW}{s['id']}{RESET}  {DIM}{preview}{RESET}")
+
+    print(f"\n{len(sessions)} session(s) total")
+
+
+def cmd_show(session_id: str, head: int | None, grep: str | None):
+    path = find_session_file(session_id)
+    if path is None:
+        print(f"Session not found: {session_id}", file=sys.stderr)
+        sys.exit(1)
+
+    messages = parse_messages(path)
+    if not messages:
+        print("No messages in this session.")
+        return
+
+    if grep:
+        pattern = re.compile(grep, re.IGNORECASE)
+        messages = [m for m in messages if pattern.search(m["text"])]
+        if not messages:
+            print(f"No messages matching: {grep}")
+            return
+
+    if head is not None:
+        # head = n exchanges (user+assistant pairs), so take 2*n messages max
+        # but keep pairs together
+        exchanges = []
+        i = 0
+        while i < len(messages) and len(exchanges) < head:
+            pair = [messages[i]]
+            if i + 1 < len(messages) and messages[i + 1]["role"] != messages[i]["role"]:
+                pair.append(messages[i + 1])
+                i += 2
+            else:
+                i += 1
+            exchanges.extend(pair)
+        messages = exchanges
+
+    print(f"{BOLD}Session: {YELLOW}{session_id}{RESET}")
+    print(f"File: {DIM}{path}{RESET}")
+    print()
+
+    for msg in messages:
+        if msg["role"] == "user":
+            role_label = f"{GREEN}User{RESET}"
+        else:
+            role_label = f"{MAGENTA}Assistant{RESET}"
+        ts = format_ts(msg.get("timestamp", ""))
+        ts_str = f" {DIM}{ts}{RESET}" if ts else ""
+        print(f"{BOLD}{role_label}{ts_str}")
+        print(msg["text"])
+        print()
+
+
+def cmd_grep_all(pattern: str, project_filter: str = ""):
+    sessions = list_sessions(project_filter=project_filter)
+    regex = re.compile(pattern, re.IGNORECASE)
+    found = 0
+    for s in sessions:
+        try:
+            messages = parse_messages(s["path"])
+        except Exception:
+            continue
+        for msg in messages:
+            if regex.search(msg["text"]):
+                ts = format_ts(msg.get("timestamp", ""))
+                snippet = msg["text"].replace("\n", " ")
+                # highlight match
+                snippet = regex.sub(lambda m: f"{RED}{m.group()}{RESET}", snippet)
+                snippet = truncate(snippet, 100)
+                print(f"{YELLOW}{s['id']}{RESET} {DIM}({ts}){RESET} [{msg['role']}] {snippet}")
+                found += 1
+    if found == 0:
+        print(f"No matches for: {pattern}")
+    else:
+        print(f"\n{found} match(es)")
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Browse Claude Code session history",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("session_id", nargs="?", help="Session ID to inspect")
+    parser.add_argument("--time", "-t", action="store_true", help="Sort by modification time")
+    parser.add_argument("--project", "-p", help="Filter by project name")
+    parser.add_argument("--head", "-n", type=int, metavar="N", help="Show first N exchanges")
+    parser.add_argument("--grep", "-g", metavar="PATTERN", help="Search pattern (regex)")
+
+    args = parser.parse_args()
+
+    if args.session_id:
+        cmd_show(args.session_id, head=args.head, grep=args.grep)
+    elif args.grep:
+        cmd_grep_all(args.grep, project_filter=args.project or "")
+    else:
+        cmd_list(args)
+
+
+if __name__ == "__main__":
+    main()
